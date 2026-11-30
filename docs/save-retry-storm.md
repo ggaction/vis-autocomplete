@@ -2,7 +2,13 @@
 
 Investigation: November 30, 2026. Baseline: `187b3a537502bcb4938aa85927cc5047c91b5479`.
 
-This change is prepared and tested locally. It does **not** apply a production migration or deploy the application. The configured repository is `ggaction/vis-autocomplete`; the incident report used its former repository name.
+The application change is tested and committed. On November 30, 2026, the user authorized the production migration and the `v0.0.11` release. The configured repository is `ggaction/vis-autocomplete`; the incident report used its former repository name.
+
+## Production migration record
+
+The migration was applied at 07:38 UTC on November 30, 2026, using Supabase's migration tool. Its recorded version is `20261130073834`; the repository filename and test reference were aligned with that assigned version. Before application, the deployed function matched the reviewed implementation. After application, inspection confirmed `PT409`, no `40001`, unchanged execute ACLs, `SECURITY DEFINER`, and empty `search_path`. A rollback-only probe using an authenticated role and a random nonexistent project confirmed the conflict code without writing a project. A subsequent activity check found no remaining `save_project` sessions; no connections were cancelled or terminated.
+
+Supabase's migration history was empty before this application even though the older schema already existed. Do not blindly push the repository's historical migrations to this project; reconcile the historical baseline separately first. The release workflow verifies application deployment independently of this migration record.
 
 ## Root cause and evidence
 
@@ -25,7 +31,7 @@ References:
 
 | Concern | Implementation reference | Behavior |
 | --- | --- | --- |
-| Database error contract | [Migration](../supabase/migrations/20261130064357_project_save_conflict.sql), line 18 | `revision_conflict` uses `PT409`, mapped to HTTP 409. |
+| Database error contract | [Migration](../supabase/migrations/20261130073834_project_save_conflict.sql), line 18 | `revision_conflict` uses `PT409`, mapped to HTTP 409. |
 | Editor revision lineage | [client.js](../web/cloud/client.js), `queueSnapshot`, line 211 | Capture expected revision when the edit is queued, not from another tab's newest head when sent. Globally ordered durable queue keys preserve authored revision order. Startup continues pending lineage, or the acknowledged revision, even when the app restores its draft without calling `open`. |
 | Serialization | `client.js`, `syncLock`, line 260 | One owner-wide save drain using Web Locks and an atomic IndexedDB lease. This also serializes individual projects. Lease expires after two minutes if a tab disappears; a heartbeat extends it while active. |
 | Frozen operations | `client.js`, `drainJobs`, line 274 | Persist the complete request before network delivery. Retried operation ID, expected revision, document, delta, name, and thumbnail remain identical, even after a late thumbnail or reload. |
@@ -88,7 +94,7 @@ Local evidence is kept under ignored `output/save-retry-storm/` and `output/clou
 ## Deployment procedure — requires explicit approval
 
 1. Obtain approval for the production migration and the user-selected release version. Read the current function definition/ACLs and migration history again; verify the deployed function has not gained unrelated changes since this investigation. Preserve any newer security or validation changes when applying the error-code fix.
-2. Apply `20261130064357_project_save_conflict.sql` through the normal Supabase migration process. Do not replay all historical migrations blindly or edit production rows. Confirm the function now raises `PT409` for a revision mismatch and still enforces ownership. Do not deliberately send a stale request to the old `40001` function to test it.
+2. Apply `20261130073834_project_save_conflict.sql` through the normal Supabase migration process. Do not replay all historical migrations blindly or edit production rows. Confirm the function now raises `PT409` for a revision mismatch and still enforces ownership. Do not deliberately send a stale request to the old `40001` function to test it.
 3. Assess existing long-running PostgREST work. A function replacement may not terminate transactions already retrying the old function. If pool contention persists, identify those specific sessions and arrange an approved operational cancellation/restart or Supabase support intervention. Do not broadly kill connections. Supabase also documents upgrading the affected PostgREST version as a mitigation.
 4. Release the patched client promptly using the authorized version-tag process in [releases.md](releases.md). No automatic deployment on an ordinary push. During the short migration-first window, old clients can still retry failures periodically, but new RPCs no longer enter the server's `40001` serialization loop.
 5. Refresh active tabs. Do not clear storage. Review Pending saves and explicitly preserve conflicting/legacy pending work as copies.

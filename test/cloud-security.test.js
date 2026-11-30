@@ -35,7 +35,7 @@ test('Postgres policies, ownership, idempotency, conflicts and consent epochs',a
       insert into auth.users(id) values('${alice}'),('${bob}');`);
     await db.exec(await readFile(new URL('../supabase/migrations/202610250001_cloud.sql',import.meta.url),'utf8'));
     await db.exec(await readFile(new URL('../supabase/migrations/202610260001_guest_access.sql',import.meta.url),'utf8'));
-    await db.exec(await readFile(new URL('../supabase/migrations/20261130064357_project_save_conflict.sql',import.meta.url),'utf8'));
+    await db.exec(await readFile(new URL('../supabase/migrations/20261130073834_project_save_conflict.sql',import.meta.url),'utf8'));
     const as=async uid=>db.exec(`reset role; set role authenticated; select set_config('request.jwt.claim.sub','${uid}',false);`);
     const hash='a'.repeat(64),path=`${alice}/datasets/${hash}.json`,project='33333333-3333-4333-8333-333333333333',op='44444444-4444-4444-8444-444444444444';
     const document={format:'visualization-autocomplete',datasets:[{importRef:{path}}]};

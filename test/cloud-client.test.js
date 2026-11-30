@@ -443,6 +443,23 @@ test('reload uses the acknowledged revision for rename and continues outstanding
  }finally{a.destroy();}
 });
 
+test('browser locks hand off immediately and ignore stale fallback leases left by an old tab',async()=>{
+ environment();const m=atomicLocal(mock());strictSaves(m);const descriptor=Object.getOwnPropertyDescriptor(navigator,'locks');
+ let entered,release;const started=new Promise(r=>entered=r),gate=new Promise(r=>release=r);let lockCalls=0;
+ Object.defineProperty(navigator,'locks',{configurable:true,value:{async request(name,run){
+  assert.equal(name,'vis-project-save:test-user');assert.equal(typeof run,'function','Wait for handoff instead of ifAvailable polling');
+  lockCalls++;entered();await gate;return run();
+ }}});
+ const a=await createAccount({...m,config});
+ try{
+  await m.local.put('save-lock:test-user',{token:'closed-tab',expires:Date.now()+120000});
+  await a.save(project(1));online(true);const syncing=a.drain();await started;
+  assert.equal(saves(m).length,0);await a.save(project(2));release();await syncing;
+  assert.equal(m.remote.get(a.current.id).revision,2);assert.equal((await a.syncProblems()).length,0);
+  assert.ok(lockCalls>=1);
+ }finally{release();a.destroy();if(descriptor)Object.defineProperty(navigator,'locks',descriptor);else delete navigator.locks;}
+});
+
 test('persistent revision conflicts stop after one RPC despite new edits, timer ticks, and reload',async()=>{
  for(const code of ['40001','PT409']){
   environment();const m=atomicLocal(mock());let time=0;

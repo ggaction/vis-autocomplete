@@ -8,6 +8,8 @@ The application change is tested and committed. On November 30, 2026, the user a
 
 The migration was applied at 07:38 UTC on November 30, 2026, using Supabase's migration tool. Its recorded version is `20261130073834`; the repository filename and test reference were aligned with that assigned version. Before application, the deployed function matched the reviewed implementation. After application, inspection confirmed `PT409`, no `40001`, unchanged execute ACLs, `SECURITY DEFINER`, and empty `search_path`. A rollback-only probe using an authenticated role and a random nonexistent project confirmed the conflict code without writing a project. A subsequent activity check found no remaining `save_project` sessions; no connections were cancelled or terminated.
 
+A corrected log query against `event_message` verified **56,682 `40001` revision-conflict entries** between November 29 at 15:50 UTC and the migration. The immediate post-migration window contained three `PT409` conflict entries and no new `40001` entries. This is a bounded observation, not a promise about future traffic; logs can arrive late. A REST permission probe returned the expected unauthenticated denial in approximately 0.5 seconds rather than a pool timeout.
+
 Supabase's migration history was empty before this application even though the older schema already existed. Do not blindly push the repository's historical migrations to this project; reconcile the historical baseline separately first. The release workflow verifies application deployment independently of this migration record.
 
 ## Root cause and evidence
@@ -19,7 +21,7 @@ There are two independent retry loops, not just an autosave timer problem.
 
 The installed Supabase JavaScript transport was also inspected: `@supabase/postgrest-js/src/fetchWithRetry.ts` restricts its automatic retries to GET/HEAD/OPTIONS. It is **not** the source of POST `save_project` retries. The application uses a vanilla JavaScript account lifecycle, not React effects. Auth callbacks, autosave, online/visibility events, thumbnails, and the interval all reach the same drain path.
 
-The supplied incident report counted 52,831 conflicts over approximately 15 hours. A historical log query during this investigation did not return that interval's entries, so this count was **not independently reverified**. An empty log query or a healthy advisor result does not establish incident resolution.
+The supplied incident report counted 52,831 conflicts over approximately 15 hours. The initial query incorrectly looked for the error text inside `log_attributes` and returned no entries. The subsequent deployment investigation queried `event_message` and confirmed the continued storm through the migration (see the production record above). An empty log query or a healthy advisor result does not establish incident resolution.
 
 References:
 
@@ -33,12 +35,12 @@ References:
 | --- | --- | --- |
 | Database error contract | [Migration](../supabase/migrations/20261130073834_project_save_conflict.sql), line 18 | `revision_conflict` uses `PT409`, mapped to HTTP 409. |
 | Editor revision lineage | [client.js](../web/cloud/client.js), `queueSnapshot`, line 211 | Capture expected revision when the edit is queued, not from another tab's newest head when sent. Globally ordered durable queue keys preserve authored revision order. Startup continues pending lineage, or the acknowledged revision, even when the app restores its draft without calling `open`. |
-| Serialization | `client.js`, `syncLock`, line 260 | One owner-wide save drain using Web Locks and an atomic IndexedDB lease. This also serializes individual projects. Lease expires after two minutes if a tab disappears; a heartbeat extends it while active. |
-| Frozen operations | `client.js`, `drainJobs`, line 274 | Persist the complete request before network delivery. Retried operation ID, expected revision, document, delta, name, and thumbnail remain identical, even after a late thumbnail or reload. |
+| Serialization | `client.js`, `syncLock`, line 263 | One owner-wide save drain using Web Locks with immediate queued handoff. Browsers without Web Locks use an atomic IndexedDB lease instead. Never combine both: a tab reload can release its browser lock while leaving a stale lease. The fallback lease expires after two minutes if a tab disappears; a heartbeat extends it while active. |
+| Frozen operations | `client.js`, `drainJobs`, line 277 | Persist the complete request before network delivery. Retried operation ID, expected revision, document, delta, name, and thumbnail remain identical, even after a late thumbnail or reload. |
 | Conflicts | [save-policy.js](../web/cloud/save-policy.js), line 3; `drainJobs` | Recognize `PT409` and legacy `40001` with exact `revision_conflict` message. Persist a terminal state before one bounded remote-document read. Never retry that write automatically. A real serialization failure with a different message remains transient. |
 | Transient failures | `save-policy.js`, `failedSaveState`, line 12 | Five automatic attempts total, persisted per project. Exponential delay from five seconds, with 0.75–1.25 jitter and a 60-second base cap. New edits, repeated drains, thumbnail completions, and reloads cannot reset the budget. |
 | Cancellation | `client.js`, `stopSync`, line 56; `destroy` | Abort in-flight save requests on account/project lifecycle changes; 30-second request deadline; epoch guards stop obsolete loops. Preserve uncertain work for an idempotent retry. |
-| Explicit recovery | `client.js`, `recoverConflict`, line 580 | User requests a separate recovered project. Copy all pending authored revisions durably before removing the original jobs. Preserve the server project. Edits queued during recovery follow the new project. |
+| Explicit recovery | `client.js`, `recoverConflict`, line 583 | User requests a separate recovered project. Copy all pending authored revisions durably before removing the original jobs. Preserve the server project. Edits queued during recovery follow the new project. |
 | Review UI | [menu.js](../web/cloud/menu.js), `reviewSync`, line 107 | Header “Review sync” and workspace “Pending saves” expose conflicts and paused sync. Conflicts offer “Save my edits as a copy”; other failures offer an explicit retry. |
 
 The migration changes only the error code in the existing function body. `CREATE OR REPLACE` retains its signature and ACLs. It preserves `SECURITY DEFINER`, the empty `search_path`, owner/dataset validation, registered-account enforcement, advisory lock, and idempotency check **before** revision comparison. A repeated successful operation still returns its original revision without another history record. Schema reload notification is included in the transaction.
@@ -66,6 +68,7 @@ Regression coverage in [cloud-client.test.js](../test/cloud-client.test.js):
 - Durable five-attempt budget for 504/PGRST003, backoff, and identical retry requests.
 - Committed-but-timed-out operations: no duplicate revisions; subsequent changes use the correct revision.
 - Concurrent account clients sharing storage: stale documents conflict instead of silently replacing newer edits.
+- A stale fallback lease cannot block a browser that supports Web Locks; busy locks hand off without waiting for the polling interval. Release CI exposed this reload/handoff timing case before application deployment.
 - Twenty edits during an in-flight save: max one request in flight and all twenty revisions preserved.
 - Project switch/destruction: abort delivery, stop the old loop, retain pending work.
 - Failed conflict-document reads, old pending jobs, explicit recovery, and edits arriving during recovery.
@@ -87,7 +90,9 @@ npm run check:docs
 git diff --check
 ```
 
-Results on November 30, 2026: **92/92 cloud and research tests passed**, including 38 account-client cases; the production build passed; the full Chromium cloud-auth scenario passed, including the new conflict review/reload/recovery flow and existing preview/transition, facet/concat, direct editing, and replay checks. Contributor documentation validation and `git diff --check` also passed. No production write or deployment was performed.
+Initial results on November 30, 2026: **92/92 cloud and research tests passed**, including 38 account-client cases; the production build passed; the full Chromium cloud-auth scenario passed, including the new conflict review/reload/recovery flow and existing preview/transition, facet/concat, direct editing, and replay checks. Contributor documentation validation and `git diff --check` also passed. No production write or deployment was performed during that initial implementation.
+
+Release CI subsequently exposed the lock handoff/reload case. After the lock fix, **93/93 cloud and research tests passed** (39 account-client cases), the build passed, and the complete Chromium flow above passed again. The initial `v0.0.11` run stopped at verification, with its release job skipped; all four regression shards passed. The application must only deploy from a tag containing the lock fix and passing the full workflow.
 
 Local evidence is kept under ignored `output/save-retry-storm/` and `output/cloud-testing/`, not committed. Do not interpret these tests as a claim that production is already healthy.
 

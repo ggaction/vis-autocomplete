@@ -255,9 +255,14 @@ export async function createAccount({ changed = () => {}, status = () => {}, con
       : state?.phase === 'paused' ? 'Saved locally · sync paused. Review to retry.'
       : state?.phase === 'retry' ? 'Saved locally · waiting to retry' : 'Saved locally · syncing…', Boolean(state));
   }
-  // Web Locks coordinate modern tabs. The transactional lease also protects
-  // browsers without Web Locks and survives a tab disappearing mid-request.
+  // Web Locks are released by the browser when a tab disappears. Do not add a
+  // persistent lease inside that lock: a reload can leave the lease behind and
+  // block every new owner for two minutes despite the browser lock being free.
+  // Queue one waiter per account instance so a busy tab hands off immediately,
+  // instead of delaying a save until the next five-second polling interval.
   async function syncLock(owner, run) {
+    if (navigator.locks?.request) return navigator.locks.request(`vis-project-save:${owner}`, run);
+    // Older browsers use the transactional lease as a fallback only.
     const acquire = async () => {
       const key = `save-lock:${owner}`, token = crypto.randomUUID();
       const lease = await updateLocal(key, old => old?.expires > now() ? old : { token, expires: now() + 120000 });
@@ -267,9 +272,7 @@ export async function createAccount({ changed = () => {}, status = () => {}, con
       try { return await run(); }
       finally { clearInterval(heartbeat); await updateLocal(key, old => old?.token === token ? { token, expires: 0 } : old); }
     };
-    return navigator.locks?.request
-      ? navigator.locks.request(`vis-project-save:${owner}`, { ifAvailable: true }, lock => lock ? acquire() : undefined)
-      : acquire();
+    return acquire();
   }
   async function drainJobs(owner, epoch) {
     if (guest()) return;

@@ -19,7 +19,7 @@ function mock(owner={id:'test-user',email:'a@example.org'}) {
       if(name==='record_research_batch')return {data:{ok:true}};
       if(name==='save_project') {
         if(failSave)return {error:{code:'network'}};
-        if(conflict){conflict=false;return {error:{code:'40001'}};}
+        if(conflict){conflict=false;return {error:{code:'40001',message:'revision_conflict'}};}
         remote.set(args.project,{id:args.project,title:args.name,snapshot:args.document,revision:args.expected+1,thumbnail:args.thumbnail});
         return {data:args.expected+1};
       }return {data:args.events?.length??0};
@@ -117,11 +117,12 @@ test('inline renaming is durable offline, preserves project content, and never a
   await assert.rejects(a.rename('   ',second),/Enter a project name/);
  }finally{a.destroy();}
 });
-test('Save conflicts create a recovered project and offline opening uses latest pending work',async()=>{
+test('Save conflicts stop until explicitly recovered and offline opening uses latest pending work',async()=>{
  environment();const m=mock(),a=await createAccount({...m,config});
  try{
   await a.save(project(1));const old=a.current.id;m.setConflict();online(true);await a.drain();
-  assert.notEqual(a.current.id,old);assert.match(a.current.title,/recovered copy/);
+  assert.equal(a.current.id,old);assert.equal((await a.syncProblems())[0].phase,'conflict');
+  await a.recoverConflict(old);await a.drain();assert.notEqual(a.current.id,old);assert.match(a.current.title,/recovered copy/);
   m.setFail(true);await a.save(project(2));await a.drain();
   const opened=await a.open(a.current.id);assert.deepEqual(opened.datasets[0].imported,imported);assert.deepEqual(opened.datasets[0].session.entries[0].calls,[2]);
  }finally{a.destroy();}
@@ -406,4 +407,243 @@ test('Unavailable research preference storage stops logging without preventing s
  const get=m.local.get;m.local.get=key=>key.startsWith('research-optout:')?Promise.reject(Error('unavailable')):get(key);
  const account=await createAccount({...m,config});try{assert.equal(account.user.id,'test-user');assert.equal(account.loaded,true);assert.equal(account.research.enabled,false);}
  finally{account.destroy();}
+});
+
+const saves = m => m.calls.filter(([name]) => name === 'save_project').map(([, args]) => args);
+const atomicLocal = m => { m.local.update = async (key, transform) => {
+ const value = transform(structuredClone(m.map.get(key))); if (value !== undefined) m.map.set(key, structuredClone(value)); return structuredClone(value);
+}; return m; };
+const strictSaves = m => {
+ const original = m.client.rpc.bind(m.client), receipts = new Map();
+ m.client.rpc = async (name, args) => {
+  if(name !== 'save_project')return original(name,args);
+  m.calls.push([name,structuredClone(args)]);
+  if(receipts.has(args.operation))return {data:receipts.get(args.operation)};
+  const row=m.remote.get(args.project);
+  if((row?.revision??0)!==args.expected)return {error:{code:'PT409',message:'revision_conflict'},status:409};
+  const revision=args.expected+1;receipts.set(args.operation,revision);
+  m.remote.set(args.project,{id:args.project,title:args.name,revision,snapshot:structuredClone(args.document),thumbnail:args.thumbnail});
+  return {data:revision};
+ };
+ return receipts;
+};
+
+test('reload uses the acknowledged revision for rename and continues outstanding queue lineage',async()=>{
+ environment();const m=atomicLocal(mock());strictSaves(m);let a=await createAccount({...m,config});
+ try{
+  await a.save(project(1));online(true);await a.drain();const id=a.current.id;
+  a.destroy();a=await createAccount({...m,config});
+  await a.rename('Renamed after reload');await a.drain();
+  assert.equal(m.remote.get(id).revision,2);assert.equal(m.remote.get(id).title,'Renamed after reload');
+  online(false);await a.save(project(2));await a.save(project(3));
+  a.destroy();a=await createAccount({...m,config});await a.save(project(4));
+  online(true);await a.drain();
+  assert.equal(m.remote.get(id).revision,5);assert.deepEqual(saves(m).map(r=>r.expected),[0,1,2,3,4]);
+  assert.equal((await a.syncProblems()).length,0);
+ }finally{a.destroy();}
+});
+
+test('persistent revision conflicts stop after one RPC despite new edits, timer ticks, and reload',async()=>{
+ for(const code of ['40001','PT409']){
+  environment();const m=atomicLocal(mock());let time=0;
+  m.client.rpc=async(name,args)=>{m.calls.push([name,structuredClone(args)]);if(saves(m).length>12)throw new Error('Baseline safety cutoff');return {error:{code,message:'revision_conflict'},status:code==='PT409'?409:500};};
+  let a=await createAccount({...m,config,now:()=>time});
+  try{
+   await a.save(project(1));const id=a.current.id;online(true);await a.drain();
+   for(let n=2;n<25;n++){time+=60000;await a.save(project(n));await a.drain();}
+   assert.equal(saves(m).length,1);assert.equal(a.current.id,id);
+   assert.equal([...m.map.keys()].filter(k=>k.startsWith('job:')).length,24);
+   a.destroy();a=await createAccount({...m,config,now:()=>time});
+   for(let n=0;n<20;n++){time+=60000;await a.drain();}
+   assert.equal(saves(m).length,1);assert.equal((await a.syncProblems())[0].phase,'conflict');
+   assert.deepEqual((await a.open(id)).datasets[0].session.entries[0].calls,[24]);
+  }finally{a.destroy();}
+ }
+});
+
+test('504 retries have a durable five-attempt budget, jitter, and an identical operation and payload',async()=>{
+ environment();const m=atomicLocal(mock());let time=1000;
+ m.client.rpc=async(name,args)=>{m.calls.push([name,structuredClone(args)]);return {error:{code:'PGRST003',message:'pool timeout'},status:504};};
+ let a=await createAccount({...m,config,now:()=>time,random:()=>0.5});
+ try{
+  await a.save(project(1),'first');online(true);await a.drain();const first=saves(m)[0];
+  for(let n=0;n<30;n++)await a.drain();assert.equal(saves(m).length,1);
+  const firstState=(await a.syncProblems())[0];assert.equal(firstState.nextAttemptAt,6000);
+  for(let n=2;n<=5;n++){time=(await a.syncProblems())[0].nextAttemptAt;await a.save(project(n),'new');await a.drain();}
+  assert.equal(saves(m).length,5);saves(m).forEach(request=>assert.deepEqual(request,first));
+  a.destroy();a=await createAccount({...m,config,now:()=>time});
+  time+=86400000;await a.save(project(6));await a.drain();assert.equal(saves(m).length,5);
+  assert.equal((await a.syncProblems())[0].phase,'paused');
+  assert.equal([...m.map.keys()].filter(k=>k.startsWith('job:')).length,6);
+ }finally{a.destroy();}
+});
+
+test('a committed timeout retries the original operation once without duplicate revisions or stale remote head',async()=>{
+ environment();const m=atomicLocal(mock()),receipts=strictSaves(m);let time=0,first=true;
+ const rpc=m.client.rpc;m.client.rpc=async(name,args)=>{const result=await rpc(name,args);if(name==='save_project'&&first){first=false;return {error:{code:'',message:'network failure'},status:0};}return result;};
+ const a=await createAccount({...m,config,now:()=>time,random:()=>0.5});
+ try{
+  await a.save(project(1),'first');online(true);await a.drain();const id=a.current.id;
+  await a.save(project(2),'second');time=5000;await a.drain();
+  assert.equal(receipts.size,2);assert.equal(m.remote.get(id).revision,2);
+  const requests=saves(m);assert.deepEqual(requests[1],requests[0]);assert.equal(requests[2].expected,1);
+  assert.equal([...m.map.keys()].filter(k=>k.startsWith('job:')).length,0);
+  assert.deepEqual(m.remote.get(id).snapshot.datasets[0].session.entries[0].calls,[2]);
+ }finally{a.destroy();}
+});
+
+test('two browser clients serialize saves and never silently rebase stale edits onto another tab',async()=>{
+ environment();const m=atomicLocal(mock());strictSaves(m);const a=await createAccount({...m,config});let b;
+ try{
+  await a.save(project(1));online(true);await a.drain();const id=a.current.id;
+  b=await createAccount({...m,config});await b.open(id);online(false);
+  await a.save(project(2));await b.save(project(3));online(true);
+  await Promise.all([a.drain(),b.drain()]);await a.drain();
+  assert.equal(m.remote.get(id).revision,2);assert.deepEqual(m.remote.get(id).snapshot.datasets[0].session.entries[0].calls,[2]);
+  assert.equal(saves(m).at(-1).expected,1);assert.equal((await a.syncProblems())[0].phase,'conflict');
+  assert.deepEqual((await b.open(id)).datasets[0].session.entries[0].calls,[3]);
+  const copy=await b.recoverConflict(id);await b.drain();await a.drain();
+  assert.deepEqual(m.remote.get(copy.id).snapshot.datasets[0].session.entries[0].calls,[3]);
+  assert.deepEqual(m.remote.get(id).snapshot.datasets[0].session.entries[0].calls,[2]);
+ }finally{a.destroy();b?.destroy();}
+});
+
+test('rapid edits during an in-flight save stay ordered with only one save in flight',async()=>{
+ environment();const m=atomicLocal(mock());strictSaves(m);let release,entered;
+ const gate=new Promise(r=>release=r),started=new Promise(r=>entered=r);let inFlight=0,max=0;
+ const rpc=m.client.rpc;m.client.rpc=async(name,args)=>{
+  if(name!=='save_project')return rpc(name,args);
+  inFlight++;max=Math.max(max,inFlight);if(args.expected===0){entered();await gate;}
+  try{return await rpc(name,args);}finally{inFlight--;}
+ };
+ const a=await createAccount({...m,config});
+ try{
+  await a.save(project(1));online(true);const draining=a.drain();await started;
+  for(let n=2;n<=20;n++)await a.save(project(n));release();await draining;await a.drain();
+  assert.equal(max,1);assert.equal(saves(m).length,20);assert.equal(m.remote.get(a.current.id).revision,20);
+  assert.deepEqual(m.remote.get(a.current.id).snapshot.datasets[0].session.entries[0].calls,[20]);
+ }finally{release();a.destroy();}
+});
+
+test('destroy and project switches abort in-flight saves, preserve their payload, and stop the obsolete loop',async()=>{
+ for(const action of ['destroy','newProject']){
+  environment();const m=atomicLocal(mock());let entered,aborted=false;const started=new Promise(r=>entered=r);
+  m.client.rpc=(name,args)=>{
+   if(name!=='save_project')return Promise.resolve({data:{}});
+   m.calls.push([name,structuredClone(args)]);let signal;
+   const call={retry(){return call},abortSignal(s){signal=s;return call},then(resolve){entered();return new Promise(r=>{
+    const abort=()=>{aborted=true;r({error:{code:'',message:'aborted'},status:0});};
+    if(signal.aborted)abort();else signal.addEventListener('abort',abort,{once:true});
+   }).then(resolve);}};return call;
+  };
+  const a=await createAccount({...m,config});
+  try{
+   await a.save(project(1));await a.save(project(2));online(true);const draining=a.drain();await started;
+   if(action==='destroy')a.destroy();else await a.newProject();await draining;
+   assert.equal(aborted,true);assert.equal(saves(m).length,1);
+   if(action==='destroy'){for(let n=0;n<10;n++)await a.drain();assert.equal(saves(m).length,1);}
+   assert.equal([...m.map.keys()].filter(k=>k.startsWith('job:')).length,2);
+  }finally{a.destroy();}
+ }
+});
+
+test('conflict inspection retains the remote document and manual recovery preserves all pending history',async()=>{
+ environment();const m=atomicLocal(mock());strictSaves(m);const a=await createAccount({...m,config});
+ try{
+  await a.save(project(1));online(true);await a.drain();const id=a.current.id;
+  online(false);await a.save(project(2));await a.save(project(3));
+  m.remote.get(id).revision=8;const remote=structuredClone(m.remote.get(id));
+  online(true);await a.drain();const count=saves(m).length;
+  for(let n=0;n<30;n++)await a.drain();assert.equal(saves(m).length,count);
+  const problem=(await a.syncProblems())[0];assert.equal(problem.remote.revision,8);
+  await assert.rejects(a.retrySave(id),/separate copy/);
+  const copy=await a.recoverConflict(id);await a.drain();
+  assert.deepEqual(m.remote.get(id),remote);assert.equal(m.remote.get(copy.id).revision,2);
+  assert.deepEqual(saves(m).filter(r=>r.project===copy.id).map(r=>r.document.datasets[0].session.entries[0].calls),[[2],[3]]);
+ }finally{a.destroy();}
+});
+
+test('legacy pending jobs are preserved for explicit recovery without guessing a revision',async()=>{
+ environment();const m=atomicLocal(mock());strictSaves(m);const a=await createAccount({...m,config});
+ try{
+  await a.save(project(1));const id=a.current.id;
+  for(const [key,job]of m.map)if(key.startsWith('job:')){delete job.expected;m.map.set(key,job);}
+  online(true);for(let n=0;n<10;n++)await a.drain();assert.equal(saves(m).length,0);
+  assert.equal((await a.syncProblems())[0].reason,'legacy-pending');
+  const copy=await a.recoverConflict(id);await a.drain();
+  assert.equal(m.remote.get(copy.id).revision,1);assert.equal(m.remote.has(id),false);
+ }finally{a.destroy();}
+});
+
+test('edits queued while conflict recovery is running follow the recovered project',async()=>{
+ environment();const m=atomicLocal(mock());strictSaves(m);const a=await createAccount({...m,config});
+ let release,entered;const gate=new Promise(r=>release=r),started=new Promise(r=>entered=r);
+ try{
+  await a.save(project(1));online(true);await a.drain();const id=a.current.id;
+  m.remote.get(id).revision=8;await a.save(project(2));await a.drain();
+  const original=structuredClone(m.remote.get(id)),put=m.local.put;
+  m.local.put=async(key,value)=>{if(key.startsWith('job:')&&value.id!==id){entered();await gate;}return put(key,value);};
+  const recovering=a.recoverConflict(id);await started;
+  const editing=a.save(project(3));release();const copy=await recovering;await editing;await a.drain();
+  assert.deepEqual(m.remote.get(id),original);
+  assert.equal(a.current.id,copy.id);assert.equal(m.remote.get(copy.id).revision,2);
+  assert.deepEqual(saves(m).filter(r=>r.project===copy.id).map(r=>r.document.datasets[0].session.entries[0].calls),[[2],[3]]);
+ }finally{release();a.destroy();}
+});
+
+test('a late thumbnail cannot change a request another tab already submitted',async()=>{
+ environment();const m=atomicLocal(mock());strictSaves(m);let time=0,first=true,resolveImage;
+ const image=new Promise(r=>resolveImage=r),rpc=m.client.rpc;
+ m.client.rpc=async(name,args)=>{const result=await rpc(name,args);if(name==='save_project'&&first){first=false;return {error:{code:'PGRST003'},status:504};}return result;};
+ const a=await createAccount({...m,config,now:()=>time,random:()=>0.5});let b;
+ try{
+  await a.save(project(1),image);b=await createAccount({...m,config,now:()=>time,random:()=>0.5});
+  online(true);await b.drain();const request=saves(m)[0];assert.equal(request.thumbnail,null);
+  resolveImage('late-image');await pause();time=5000;await b.drain();await a.drain();
+  assert.equal(saves(m).length,2);assert.deepEqual(saves(m)[1],request);
+  assert.equal(m.remote.get(request.project).revision,1);
+ }finally{resolveImage(null);a.destroy();b?.destroy();}
+});
+
+test('failure to retrieve the remote document leaves conflict and local edits durable',async()=>{
+ environment();const m=atomicLocal(mock());
+ const from=m.client.from;m.client.from=table=>{const q=from(table);if(table==='projects')q.single=async()=>({error:{code:'PGRST003'}});return q;};
+ m.client.rpc=async(name,args)=>{m.calls.push([name,structuredClone(args)]);return {error:{code:'PT409',message:'revision_conflict'},status:409};};
+ const a=await createAccount({...m,config});
+ try{
+  await a.save(project(1));online(true);await a.drain();
+  for(let n=0;n<20;n++)await a.drain();assert.equal(saves(m).length,1);
+  const state=(await a.syncProblems())[0];assert.equal(state.phase,'conflict');assert.equal(state.remote,undefined);
+  assert.deepEqual((await a.open(a.current.id)).datasets[0].session.entries[0].calls,[1]);
+ }finally{a.destroy();}
+});
+
+test('permanent failures pause immediately; an explicit retry resumes the same durable operation',async()=>{
+ environment();const m=atomicLocal(mock());let failed=true;
+ const rpc=m.client.rpc;m.client.rpc=async(name,args)=>{
+  if(name==='save_project'&&failed){m.calls.push([name,structuredClone(args)]);return {error:{code:'42501',message:'denied'},status:403};}
+  return rpc(name,args);
+ };
+ const a=await createAccount({...m,config});
+ try{
+  await a.save(project(1));online(true);await a.drain();const request=saves(m)[0];
+  for(let n=0;n<10;n++)await a.drain();assert.equal(saves(m).length,1);
+  assert.equal((await a.syncProblems())[0].phase,'paused');
+  failed=false;await a.retrySave(a.current.id);assert.deepEqual(saves(m)[1],request);assert.equal((await a.syncProblems()).length,0);
+ }finally{a.destroy();}
+});
+
+test('a conflicting project cannot starve another project or consented research events',async()=>{
+ environment();const m=atomicLocal(mock());const rpc=m.client.rpc;let blocked;
+ m.client.rpc=async(name,args)=>{
+  if(name==='save_project'&&args.project===blocked){m.calls.push([name,structuredClone(args)]);return {error:{code:'PT409',message:'revision_conflict'},status:409};}
+  return rpc(name,args);
+ };
+ const a=await createAccount({...m,config});
+ try{
+  await a.save(project(1));blocked=a.current.id;await a.newProject('Independent');await a.save(project(2));const other=a.current.id;
+  await a.consent(true);a.record('apply',{method:'encodeSize'});online(true);await a.drain();
+  assert.equal(m.remote.get(other).revision,1);assert.equal(saves(m).filter(r=>r.project===blocked).length,1);
+  assert.equal(m.calls.filter(([name])=>name==='record_interactions').length,1);
+ }finally{a.destroy();}
 });

@@ -35,6 +35,7 @@ test('Postgres policies, ownership, idempotency, conflicts and consent epochs',a
       insert into auth.users(id) values('${alice}'),('${bob}');`);
     await db.exec(await readFile(new URL('../supabase/migrations/202610250001_cloud.sql',import.meta.url),'utf8'));
     await db.exec(await readFile(new URL('../supabase/migrations/202610260001_guest_access.sql',import.meta.url),'utf8'));
+    await db.exec(await readFile(new URL('../supabase/migrations/20261130064357_project_save_conflict.sql',import.meta.url),'utf8'));
     const as=async uid=>db.exec(`reset role; set role authenticated; select set_config('request.jwt.claim.sub','${uid}',false);`);
     const hash='a'.repeat(64),path=`${alice}/datasets/${hash}.json`,project='33333333-3333-4333-8333-333333333333',op='44444444-4444-4444-8444-444444444444';
     const document={format:'visualization-autocomplete',datasets:[{importRef:{path}}]};
@@ -45,7 +46,11 @@ test('Postgres policies, ownership, idempotency, conflicts and consent epochs',a
     await db.query(`insert into storage.objects values('workspace',$1)`,[path]);
     await assert.rejects(db.query(`select public.save_project($1,'x','{}',0,$2,'[]',null)`,[project,op]),/Invalid project/);
     assert.equal((await save()).rows[0].revision,1);assert.equal((await save()).rows[0].revision,1);
-    await assert.rejects(save(0,'55555555-5555-4555-8555-555555555555'),/revision_conflict/);
+    await assert.rejects(save(0,'55555555-5555-4555-8555-555555555555'), error => error.code === 'PT409' && /revision_conflict/.test(error.message));
+    assert.equal((await db.query('select * from project_revisions')).rows.length,1);
+    const fn=(await db.query("select prosecdef, proconfig from pg_proc where oid='public.save_project(uuid,text,jsonb,integer,uuid,jsonb,text)'::regprocedure")).rows[0];
+    assert.equal(fn.prosecdef,true);assert.deepEqual(fn.proconfig,['search_path=""']);
+    assert.equal((await db.query("select has_function_privilege('anon','public.save_project(uuid,text,jsonb,integer,uuid,jsonb,text)','EXECUTE') as allowed")).rows[0].allowed,false);
     await as(bob);
     assert.equal((await db.query('select * from projects')).rows.length,0);
     assert.equal((await db.query('select * from project_revisions')).rows.length,0);

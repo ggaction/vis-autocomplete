@@ -79,6 +79,7 @@ export async function initializeAccountMenu({ snapshot, restore, newVisualizatio
   const accountButton = button('', () => settings()); accountButton.id = 'account-button';
   accountButton.disabled = true; header.append(accountButton);
   const cloudStatus = element('span', '', 'cloud-status'); cloudStatus.id = 'cloud-status'; cloudStatus.setAttribute('role', 'status'); header.append(cloudStatus);
+  const syncReview = button('Review sync', () => reviewSync()); syncReview.hidden = true; header.append(syncReview);
   const guestButtons = element('div', '', 'guest-account-buttons'); guestButtons.hidden = true;
   const requestAccount = mode => window.dispatchEvent(new CustomEvent('vis-account-access', { detail: mode }));
   guestButtons.append(button('Sign up', () => requestAccount('signup')), button('Sign in', () => requestAccount('signin'))); header.append(guestButtons);
@@ -101,8 +102,29 @@ export async function initializeAccountMenu({ snapshot, restore, newVisualizatio
     }
   };
   session.subscribe(update);
-  session.onStatus(text => { cloudStatus.textContent = text; });
+  session.onStatus(text => { cloudStatus.textContent = text; syncReview.hidden = account.guest || !/conflicting edits|sync paused/.test(text); });
   await update(session.state);
+  async function reviewSync() {
+    const d = dialog('Pending saves'); d.open();
+    const problems = await account.syncProblems();
+    if (!problems.length) { d.status.textContent = 'No saves need attention.'; return; }
+    for (const problem of problems) {
+      const section = element('section'); section.append(element('h3', problem.title));
+      const conflict = problem.phase === 'conflict';
+      section.append(element('p', conflict
+        ? 'Your edits are safe on this device. Save them in a separate project to avoid replacing a different or unverified server version.'
+        : 'Automatic retries have stopped or are waiting. Your edits are safe on this device.'));
+      if (conflict && problem.remote) section.append(element('p', `Server version: ${problem.remote.revision}`));
+      const action = button(conflict ? 'Save my edits as a copy' : 'Retry sync', async () => {
+        action.disabled = true;
+        try {
+          if (conflict) await account.recoverConflict(problem.id); else await account.retrySave(problem.id);
+          d.close(); await reviewSync();
+        } finally { action.disabled = false; }
+      });
+      section.append(action); d.box.append(section);
+    }
+  }
   menuButton.disabled = false; accountButton.disabled = false;
   function requireAccount() {
     if (!account.user) { location.reload(); return false; }
@@ -388,7 +410,9 @@ export async function initializeAccountMenu({ snapshot, restore, newVisualizatio
     }
     d.box.append(button('My datasets', () => { hidePreview(); return dataLibrary(); }), heading, selectionBar, list);
     list.append(empty);
-    const bottom = element('footer'); bottom.append(button('Report a problem', () => { hidePreview(); report(); }),
+    const bottom = element('footer');
+    if (!account.guest) bottom.append(button('Pending saves', () => { hidePreview(); reviewSync(); }));
+    bottom.append(button('Report a problem', () => { hidePreview(); report(); }),
       button('Settings', () => { hidePreview(); settings(); }), button('About', () => { hidePreview(); about(); }));
     d.box.append(bottom, preview);
     dismissOutside(d);

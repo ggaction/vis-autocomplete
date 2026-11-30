@@ -4,6 +4,8 @@ Ordinary commits and branch pushes run checks **without deployment**. Render's s
 
 Only the user decides the release version and timing. Do not create tags during routine development. The release trigger is a stable version tag named `vMAJOR.MINOR.PATCH` on a commit in `main`. The private app's package.json version is not an npm publication version and does not trigger a release.
 
+The save retry fix requires a database migration before its client release. Follow the [save-conflict rollout and rollback procedure](save-retry-storm.md); a frontend-only deployment does not stop PostgREST's existing `40001` transaction retry hazard.
+
 ## One-time connection
 
 In GitHub repository Settings → Secrets and variables → Actions, store **RENDER_DEPLOY_HOOK_URL** using this service's private Deploy Hook from Render Settings. This grants Actions permission to deploy this service only. Do not use a workspace-wide API key. Never put the hook in Git, chat, output files or logs, or open it in a browser (GET triggers deployment).

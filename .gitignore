@@ -29,3 +29,6 @@ __pycache__/
 
 # Optional local Python browser-test environment.
 .venv/
+
+# Supabase CLI cache (migrations remain versioned).
+/supabase/.temp/

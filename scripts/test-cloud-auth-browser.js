@@ -23,7 +23,7 @@ await context.addInitScript(() => {
 });
 const page=await context.newPage(),errors=[],events=[],reports=[],projects=new Map(),uploads=new Map();let profile=null,revision=0;const assetRequests=[];
 await context.route('**/api/research',async route=>{const req=route.request(),raw=req.postDataBuffer();const batch=JSON.parse((req.headers()['content-encoding']==='gzip'?gunzipSync(raw):raw).toString());events.push(...batch.events);await route.fulfill({json:{ok:true,id:batch.id}});});
-let refreshRequests=0,projectReads=0;const failedDeletes=new Set();
+let refreshRequests=0,projectReads=0;const failedDeletes=new Set(),saveRequests=[];
 page.on('request', req=>assetRequests.push(new URL(req.url()).pathname));
 page.setDefaultTimeout(60000);
 const user={id:'11111111-1111-4111-8111-111111111111',aud:'authenticated',email:'user@example.org',app_metadata:{provider:'email',providers:['email']},user_metadata:{},identities:[],created_at:new Date().toISOString()};
@@ -47,7 +47,8 @@ const mockTransport = async route=>{
  if(u.pathname.endsWith('/rpc/set_research_consent_v2')){profile={id:user.id,research_enabled:body.enabled,consent_version:'recommendation-research-v2',consent_revision:++revision};return json(profile);}
  if(u.pathname.endsWith('/rpc/record_interactions')){events.push(...body.events);return json(body.events.length);}
  if(u.pathname.endsWith('/rpc/save_project')){
-  const row=projects.get(body.project);if((row?.revision??0)!==body.expected)return json({code:'40001',message:'revision_conflict'},409);
+  saveRequests.push(body);
+  const row=projects.get(body.project);if((row?.revision??0)!==body.expected)return json({code:'PT409',message:'revision_conflict'},409);
   projects.set(body.project,{id:body.project,title:body.name,snapshot:body.document,revision:body.expected+1,thumbnail:body.thumbnail,updated_at:new Date().toISOString()});return json(body.expected+1);
  }
  if(u.pathname==='/rest/v1/projects'){
@@ -534,6 +535,28 @@ try{
  await dialog().getByLabel('I am an AI agent using this system.',{exact:true}).check();
  await dialog().getByRole('button',{name:'Send report',exact:true}).click();await page.getByRole('heading',{name:'Report received'}).waitFor();
  assert.equal(reports.length,2);assert.deepEqual(reports[1].context,{reporter:{isAiAgent:true}});assert.equal(reports[1].share_data,false);await close();await close();
+ // A server edit while this document is open must never be silently rebased.
+ // Verify the actual IndexedDB queue, review UI, and explicit copy recovery.
+ await expect(page.locator('#cloud-status')).toHaveText('Saved');
+ const serverCars=structuredClone(projects.get(carsId));
+ serverCars.revision+=1;serverCars.title='Edited in another browser';projects.set(carsId,serverCars);
+ await page.locator('#workspace-menu').click();
+ await carsItem.getByRole('button',{name:/^Open /}).dblclick();
+ await carsItem.getByRole('textbox',{name:'Project name',exact:true}).fill('My preserved edits');
+ await carsItem.getByRole('textbox',{name:'Project name',exact:true}).press('Enter');
+ await expect(page.locator('#cloud-status')).toContainText('conflicting edits');await close();
+ const attempts=saveRequests.length;
+ await page.reload();await page.locator('#current canvas').waitFor();
+ await page.getByRole('button',{name:'Review sync',exact:true}).click();
+ await expect(dialog()).toContainText(`Server version: ${serverCars.revision}`);
+ await page.screenshot({path:'output/cloud-testing/save-conflict.png'});
+ // Cross a normal autosave polling interval: a terminal conflict stays stopped.
+ await page.waitForTimeout(5200);assert.equal(saveRequests.length,attempts);
+ await dialog().getByRole('button',{name:'Save my edits as a copy',exact:true}).click();
+ await expect.poll(()=>[...projects.values()].some(row=>row.title==='My preserved edits (recovered copy)')).toBe(true);
+ assert.deepEqual(projects.get(carsId),serverCars);
+ await expect(dialog()).toContainText('No saves need attention.');await close();
+ await expect(page.locator('#cloud-status')).toHaveText('Saved');
  // Reload restores this account's local draft without showing a guest chart.
  await page.reload();await page.locator('#current canvas').waitFor();assert.equal(await page.locator('#dataset').inputValue(),'cars');
  await page.locator('#account-button').click();await dialog().getByRole('button',{name:'Sign out',exact:true}).click();
@@ -556,5 +579,5 @@ try{
  await page.locator('#current canvas').waitFor();
  await checkAdjacentFilteredCars(page);
  await checkElementSelection(page);
- assert.deepEqual(errors,[]);console.log('Mock transport: signup, signin, consent, autosave, account view settings, fresh-device restore, compact workspace/hover previews, rename, selection, duplication, bulk delete/retry, active deletion, reports, flash-free reload/token refresh, verification retry/rejection, signout isolation passed.');
-}catch(error){console.error('UI failure',error,errors);await page.screenshot({path:'output/cloud-testing/auth-failure.png',fullPage:true}).catch(()=>{});throw error;}finally{await browser.close();await new Promise(r=>server.close(r));}
+ assert.deepEqual(errors,[]);console.log('Mock transport: signup, signin, consent, autosave, account view settings, fresh-device restore, compact workspace/hover previews, rename, selection, duplication, bulk delete/retry, active deletion, reports, persistent conflict review and copy recovery, flash-free reload/token refresh, verification retry/rejection, signout isolation passed.');
+}catch(error){console.error('UI failure',error,errors,saveRequests.slice(-12).map(r=>({expected:r.expected,name:r.name,changes:r.changes.map(c=>({op:c.op,path:c.path}))})));await page.screenshot({path:'output/cloud-testing/auth-failure.png',fullPage:true}).catch(()=>{});throw error;}finally{await browser.close();await new Promise(r=>server.close(r));}
